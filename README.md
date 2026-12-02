@@ -12,6 +12,8 @@ The sensor detects people who are moving and people who are sitting still. Every
 
 The sensor's **OUT** pin is also read as a fast hardware occupancy signal, and the D1 Mini's onboard LED (GPIO2 / D4) shows its state.
 
+State changes are published over **MQTT**. Each board uses its own topic prefix built from its MAC address, so several identical boards can share one broker.
+
 ## Hardware
 
 | Part | Notes |
@@ -37,13 +39,14 @@ The D1 Mini's **5V** pin is connected to USB 5 V through a diode, so it gives ab
 
 The ESP8266 has only one full UART, and `Serial` (USB) already uses it. The second UART (`Serial1`) can only transmit. So the sensor uses **SoftwareSerial** on D5/D6. This is the library's own ESP8266 path, and the library needs no extra changes for it.
 
-The sketch turns WiFi off at startup, because WiFi interrupts can corrupt SoftwareSerial bytes at 115200 baud. Any frame that does get corrupted fails the library's checksum and is skipped. Setting **Tools → CPU Frequency** to **160 MHz** makes SoftwareSerial at 115200 a little more reliable.
+WiFi interrupts can occasionally corrupt a SoftwareSerial byte at 115200 baud. Any frame that gets corrupted fails the library's checksum and is skipped, so at worst a 0.5 s report is lost. Setting **Tools → CPU Frequency** to **160 MHz** makes SoftwareSerial at 115200 more reliable. If you see many missed reports, the sensor's baud rate can be lowered to 57600 with the library's `setBaudrate()`.
 
 D3, D4 and D8 are avoided for the sensor, because they set the boot mode at power-up.
 
 ## Software
 
 - Arduino IDE with the **esp8266 core 3.x** (it includes SoftwareSerial)
+- **PubSubClient** by Nick O'Leary (Library Manager)
 - Board: **LOLIN(WEMOS) D1 R2 & mini**
 - Serial Monitor at **115200** baud
 
@@ -78,6 +81,8 @@ WemosD1_C4002_Presence/
 ├── WemosD1_C4002_Presence.ino
 ├── DFRobot_C4002.h        ← patched (packed sDetectResult_t)
 ├── DFRobot_C4002.cpp
+├── secrets.h            ← WiFi / MQTT settings (not in git)
+├── .gitignore
 └── README.md
 ```
 
@@ -90,12 +95,63 @@ These settings are constants at the top of the sketch:
 | `PIN_C4002_RX` / `PIN_C4002_TX` | D5 / D6 | SoftwareSerial pins (ESP side) |
 | `PIN_C4002_OUT` | D7 | Sensor OUT pin |
 | `PIN_LED` | `LED_BUILTIN` (D4) | Onboard LED, active LOW |
-| `RANGE_NEAR_CM` / `RANGE_FAR_CM` | 0 / 600 | Detection range (0–1100 cm) |
+| `RANGE_NEAR_CM` / `RANGE_FAR_CM` | 0 / 150 | Detection range (0–1100 cm) |
 | `DISAPPEAR_DELAY_S` | 10 | Seconds that presence is held after the target is lost |
 | `REPORT_PERIOD_x100` | 5 | Report interval in 0.1 s steps (5 = 0.5 s) |
 | `LIGHT_THRESH_LUX` | 0 | Light threshold (0 = ignore light) |
 
 The sensor uses 80 cm distance gates (15 gates, about 11.6 m maximum), with all motion and presence gates enabled. The OUT pin is set to mode 3, so it goes high on motion **or** presence.
+
+## MQTT
+
+### Settings
+
+WiFi and broker settings are in `secrets.h`, next to the sketch:
+
+```cpp
+#define WIFI_SSID  "your-ssid"
+#define WIFI_PASS  "your-wifi-password"
+#define MQTT_HOST  "192.168.1.x"
+#define MQTT_PORT  1883
+#define MQTT_USER  ""      // leave "" for an anonymous broker
+#define MQTT_PASS  ""
+```
+
+`secrets.h` is listed in `.gitignore`, so your passwords aren't pushed to GitHub. After cloning the repo, create it yourself from the example above.
+
+### Topics
+
+Each board builds a device ID from the last three bytes of its WiFi MAC address, for example `C4002_A1B2C3`. The ID is printed on the Serial Monitor at startup, and it's also used as the board's WiFi hostname.
+
+| Topic | Payload | Retained | Sent when |
+|---|---|---|---|
+| `C4002_XXXXXX/status` | `online` / `offline` | yes | On connect; `offline` is the last-will message, sent by the broker if the board drops off |
+| `C4002_XXXXXX/state` | `none` / `presence` / `motion` | yes | The target state changes |
+| `C4002_XXXXXX/occupied` | `ON` / `OFF` | yes | The OUT pin changes |
+| `C4002_XXXXXX/data` | JSON | no | The target state changes |
+
+`state` comes from the UART reports and has three levels. `occupied` follows the OUT pin, which goes high on motion or presence, so it's the simplest one to use as an occupancy sensor. After every (re)connect the board publishes its current `state` and `occupied` values again.
+
+Example `data` payload:
+
+```json
+{"state":"motion","lux":12.3,"hold":10,"presence_m":1.25,"presence_e":88,"motion_m":1.10,"motion_e":99,"speed":0.12,"direction":"Away"}
+```
+
+When the state is `none`, the distance and energy fields hold the last values the sensor reported and should be ignored.
+
+### Home Assistant example
+
+```yaml
+mqtt:
+  binary_sensor:
+    - name: "Workbench presence"
+      state_topic: "C4002_A1B2C3/occupied"
+      availability_topic: "C4002_A1B2C3/status"
+      payload_available: "online"
+      payload_not_available: "offline"
+      device_class: occupancy
+```
 
 ### Environment calibration (optional)
 

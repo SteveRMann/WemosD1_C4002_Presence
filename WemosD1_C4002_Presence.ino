@@ -6,15 +6,25 @@
   The sensor's OUT pin is also read as a fast hardware presence signal, and the
   D1 Mini's onboard LED (GPIO2 / D4, active LOW) mirrors it.
 
+  MQTT: each board publishes under C4002_XXXXXX/ where XXXXXX is the last three
+  bytes of its WiFi MAC address, so identical boards get their own topics:
+    C4002_XXXXXX/status    online / offline         (retained, LWT)
+    C4002_XXXXXX/state     none / presence / motion (retained, on change)
+    C4002_XXXXXX/occupied  ON / OFF                 (retained, OUT pin, on change)
+    C4002_XXXXXX/data      JSON snapshot            (on state change)
+  WiFi and broker settings are in secrets.h.
+
   Ported from FireBeetleC6_C4002_Presence (FireBeetle 2 ESP32-C6).
 
-  Library:  DFRobot_C4002 (patched local copy in this folder, see README)
-  Board:    "LOLIN(WEMOS) D1 R2 & mini" (esp8266 core 3.x)
-            Optional: Tools > CPU Frequency: 160 MHz (helps SoftwareSerial at 115200)
+  Libraries: DFRobot_C4002 (patched local copy in this folder, see README)
+             PubSubClient by Nick O'Leary (Library Manager)
+  Board:     "LOLIN(WEMOS) D1 R2 & mini" (esp8266 core 3.x)
+             Recommended: Tools > CPU Frequency: 160 MHz (helps SoftwareSerial at 115200)
 
   The ESP8266 has only one full UART and it's used by USB Serial, so the sensor
-  runs on SoftwareSerial (the library's ESP8266 path). WiFi is switched off
-  because its interrupts can corrupt SoftwareSerial bytes at 115200.
+  runs on SoftwareSerial (the library's ESP8266 path). WiFi interrupts can corrupt
+  an occasional SoftwareSerial byte at 115200; the library's checksum rejects those
+  frames, so at worst a report is skipped.
 
   Wiring (sensor -> D1 Mini):
     VIN -> 5V    (USB 5 V; sensor needs 3.6-5.5 V, the 3V3 pin is NOT enough)
@@ -79,8 +89,10 @@ Both run at the same time. In your output, Motion means it sees movement, and St
 */
 
 #include <ESP8266WiFi.h>
+#include <PubSubClient.h>
 #include <SoftwareSerial.h>
 #include "DFRobot_C4002.h"
+#include "secrets.h"   // WIFI_SSID, WIFI_PASS, MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASS
 
 // ---------------- Pins ----------------
 const uint8_t PIN_C4002_RX = D5;      // GPIO14: D1 Mini receives here  (sensor TX)
@@ -90,7 +102,8 @@ const uint8_t PIN_LED = LED_BUILTIN;  // GPIO2 / D4, active LOW
 
 // ---------------- Sensor settings ----------------
 const uint16_t RANGE_NEAR_CM = 0;       // 0-1100 cm
-const uint16_t RANGE_FAR_CM = 600;      // e.g. a 6 m room
+//const uint16_t RANGE_FAR_CM = 300;      // e.g. a 3 m room (Almost 10ft)
+const uint16_t RANGE_FAR_CM = 150;      // e.g. a 1.5 m room (Almost 5ft)
 const uint16_t DISAPPEAR_DELAY_S = 10;  // hold "presence" this long after target is lost
 const uint8_t REPORT_PERIOD_x100 = 5;   // report every 5 x 0.1 s = 0.5 s
 const float LIGHT_THRESH_LUX = 0;       // 0 = ignore light level (range 0-50 lux)
@@ -100,6 +113,30 @@ DFRobot_C4002 c4002(&c4002Serial, 115200);
 
 eTargetState_t lastState = eNoTarget;
 bool lastOut = false;
+
+// ---------------- MQTT ----------------
+WiFiClient   wifiClient;
+PubSubClient mqtt(wifiClient);
+
+char deviceId[13];      // "C4002_AABBCC"
+char topicStatus[32];
+char topicState[32];
+char topicOccupied[32];
+char topicData[32];
+
+bool          statePending     = true;   // re-send state after (re)connect
+bool          occupiedPending  = true;   // re-send occupied after (re)connect
+unsigned long lastMqttAttempt  = 0;
+const unsigned long MQTT_RETRY_MS = 5000;
+
+const char *stateToken(eTargetState_t s) {
+  switch (s) {
+    case eNoTarget: return "none";
+    case ePresence: return "presence";
+    case eMotion: return "motion";
+    default: return "unknown";
+  }
+}
 
 const char *stateName(eTargetState_t s) {
   switch (s) {
@@ -116,15 +153,94 @@ const char *directionName(uint8_t d) {
   return "None";
 }
 
+// Build "C4002_AABBCC" from the last three bytes of the MAC, and the topics from it
+void buildIds() {
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(deviceId, sizeof(deviceId), "C4002_%02X%02X%02X", mac[3], mac[4], mac[5]);
+  snprintf(topicStatus,   sizeof(topicStatus),   "%s/status",   deviceId);
+  snprintf(topicState,    sizeof(topicState),    "%s/state",    deviceId);
+  snprintf(topicOccupied, sizeof(topicOccupied), "%s/occupied", deviceId);
+  snprintf(topicData,     sizeof(topicData),     "%s/data",     deviceId);
+}
+
+void startWifi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);   // keep the radio awake for low MQTT latency
+  WiFi.hostname(deviceId);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  Serial.printf("Connecting to %s", WIFI_SSID);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+    delay(250);
+    Serial.print('.');
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("\nWiFi connected, IP %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("\nWiFi not connected yet - will keep trying in the background");
+  }
+}
+
+// Non-blocking: tries at most once every MQTT_RETRY_MS so sensor reading never stalls
+void mqttMaintain() {
+  if (mqtt.connected()) {
+    mqtt.loop();
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastMqttAttempt < MQTT_RETRY_MS) return;
+  lastMqttAttempt = millis();
+
+  Serial.printf("MQTT connecting to %s:%u as %s... ", MQTT_HOST, MQTT_PORT, deviceId);
+  const char *user = MQTT_USER[0] ? MQTT_USER : nullptr;   // empty = anonymous
+  const char *pass = MQTT_PASS[0] ? MQTT_PASS : nullptr;
+  bool ok = mqtt.connect(deviceId, user, pass,
+                         topicStatus, 0, true, "offline");   // LWT
+  if (ok) {
+    Serial.println("connected");
+    mqtt.publish(topicStatus, "online", true);
+    statePending    = true;   // re-send current values after every (re)connect
+    occupiedPending = true;
+  } else {
+    Serial.printf("failed, rc=%d\n", mqtt.state());
+  }
+}
+
+void publishOccupied(bool out) {
+  if (mqtt.connected()) mqtt.publish(topicOccupied, out ? "ON" : "OFF", true);
+}
+
+void publishState(eTargetState_t state, float lux, uint16_t countDn,
+                  const sPresenceTarget_t &presence, const sMotionTarget_t &motion) {
+  if (!mqtt.connected()) return;
+
+  mqtt.publish(topicState, stateToken(state), true);
+
+  char json[256];
+  snprintf(json, sizeof(json),
+           "{\"state\":\"%s\",\"lux\":%.1f,\"hold\":%u,"
+           "\"presence_m\":%.2f,\"presence_e\":%u,"
+           "\"motion_m\":%.2f,\"motion_e\":%u,\"speed\":%.2f,\"direction\":\"%s\"}",
+           stateToken(state), lux, countDn,
+           presence.distance, presence.energy,
+           motion.distance, motion.energy, motion.speed,
+           directionName(motion.direction));
+  mqtt.publish(topicData, json);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println("\nWemos D1 Mini + C4002 mmWave presence sensor");
 
-  // WiFi isn't used; turning it off keeps SoftwareSerial reliable at 115200
-  WiFi.mode(WIFI_OFF);
-  WiFi.forceSleepBegin();
-  delay(1);
+  buildIds();
+  Serial.printf("Device ID: %s\n", deviceId);
+  startWifi();
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(512);
 
   pinMode(PIN_LED, OUTPUT);
   digitalWrite(PIN_LED, HIGH);  // LED off (active LOW)
@@ -168,12 +284,16 @@ void setup() {
 }
 
 void loop() {
+  mqttMaintain();
+
   // ---- Fast path: OUT pin ----
   bool out = digitalRead(PIN_C4002_OUT) == HIGH;
   digitalWrite(PIN_LED, out ? LOW : HIGH);  // active LOW
-  if (out != lastOut) {
+  if (out != lastOut || occupiedPending) {
+    if (out != lastOut) Serial.printf("[OUT] %s\n", out ? "OCCUPIED" : "clear");
     lastOut = out;
-    Serial.printf("[OUT] %s\n", out ? "OCCUPIED" : "clear");
+    publishOccupied(out);
+    if (mqtt.connected()) occupiedPending = false;
   }
 
   // ---- Detailed UART reports ----
@@ -192,9 +312,13 @@ void loop() {
   sPresenceTarget_t presence = c4002.getPresenceTargetInfo();
   sMotionTarget_t motion = c4002.getMotionTargetInfo();
 
-  if (state != lastState) {
-    Serial.printf(">>> State change: %s -> %s\n", stateName(lastState), stateName(state));
+  if (state != lastState || statePending) {
+    if (state != lastState) {
+      Serial.printf(">>> State change: %s -> %s\n", stateName(lastState), stateName(state));
+    }
     lastState = state;
+    publishState(state, lux, countDn, presence, motion);
+    if (mqtt.connected()) statePending = false;
   }
 
   Serial.printf("%-16s | light %5.1f lx | hold %3u s", stateName(state), lux, countDn);
