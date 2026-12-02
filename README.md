@@ -81,7 +81,8 @@ WemosD1_C4002_Presence/
 ├── WemosD1_C4002_Presence.ino
 ├── DFRobot_C4002.h        ← patched (packed sDetectResult_t)
 ├── DFRobot_C4002.cpp
-├── secrets.h            ← WiFi / MQTT settings (not in git)
+├── secrets.example.h    ← template for secrets.h
+├── secrets.h            ← your WiFi / MQTT settings (not in git)
 ├── .gitignore
 └── README.md
 ```
@@ -106,18 +107,11 @@ The sensor uses 80 cm distance gates (15 gates, about 11.6 m maximum), with all 
 
 ### Settings
 
-WiFi and broker settings are in `secrets.h`, next to the sketch:
+WiFi and broker settings go in `secrets.h`, next to the sketch. That file isn't in the repo, because it's listed in `.gitignore` to keep passwords off GitHub. To create it:
 
-```cpp
-#define WIFI_SSID  "your-ssid"
-#define WIFI_PASS  "your-wifi-password"
-#define MQTT_HOST  "192.168.1.x"
-#define MQTT_PORT  1883
-#define MQTT_USER  ""      // leave "" for an anonymous broker
-#define MQTT_PASS  ""
-```
-
-`secrets.h` is listed in `.gitignore`, so your passwords aren't pushed to GitHub. After cloning the repo, create it yourself from the example above.
+1. Copy `secrets.example.h` to `secrets.h` in the same folder.
+2. Fill in your WiFi network, WiFi password and broker address.
+3. If your broker needs a login, fill in `MQTT_USER` and `MQTT_PASS`. Leave them as `""` for an anonymous broker.
 
 ### Topics
 
