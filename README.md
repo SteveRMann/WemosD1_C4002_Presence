@@ -2,6 +2,11 @@
 
 Arduino sketch for the **Wemos (LOLIN) D1 Mini** (ESP8266) and the **DFRobot SEN0691 Fermion C4002 24 GHz mmWave human presence sensor**. It is a port of [FireBeetleC6_C4002_Presence](https://github.com/SteveRMann/FireBeetleC6_C4002_Presence).
 
+Why the Wemos D1 Mini and not the FireBeetle or another ESP32? Three reasons.
+1. On the FireBeetle 2 ESP32-C6, Vin is a 5 V input for the battery charger. It doesn't carry USB 5 V the way the 5V or Vin pin does on most development boards. The SEN0691 module needs a 3.6–5.5 V supply, so its 3.3 V pins aren't enough, and the FireBeetle needs a separate 5 V supply for the sensor. The D1 Mini's 5V pin gives about 4.7 V from USB, which powers the sensor directly.
+2. An ESP32 has a spare hardware UART for the sensor, which would be the cleaner choice. But SoftwareSerial on the D1 Mini (ESP8266) is good enough for this project: the odd corrupted frame fails the checksum and is skipped.
+3. I have a box of Wemos D1 Mini boards in my workshop. They're cheap, and when one is good enough for a project, it's my go-to board.
+
 The sensor detects people who are moving and people who are sitting still. Every 0.5 s the sketch reads its UART reports and prints:
 
 - the target state: *No target*, *Static presence* or *Motion*
